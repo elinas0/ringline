@@ -50,9 +50,31 @@ Each visitor gets their own demo, so a shared link works for many people at the 
 
 The Free plan sleeps after 15 minutes with no visitors and wakes in about a minute. The first visit after a quiet time is slow. Free instance hours are 750 per month per workspace.
 
+## Keep accounts after a restart (Supabase, optional)
+
+With no keys, accounts live in memory and reset on restart. To keep them, connect a free Supabase project:
+
+1. Make a project at [supabase.com](https://supabase.com) (free plan, no card).
+2. Open **SQL Editor**, paste all of [`supabase-schema.sql`](supabase-schema.sql), and click **Run**. It makes two tables: `accounts` and `auth_tokens`. Row Level Security is on, with no public rules, so only your server can read or write.
+3. In Supabase, open **Project Settings → API Keys** and copy the **Project URL** and the **secret key** (starts with `sb_secret_`).
+4. On Render, open the **ringline** service, click **Environment**, and add:
+   - `SUPABASE_URL` — the Project URL
+   - `SUPABASE_SERVICE_ROLE_KEY` — the secret key
+5. Save. Render restarts the app.
+
+How it works:
+
+- At startup Ringline loads every account and sign-in token into memory. On every change to a signed-in account (profile, password, business, number, bookings, calls, keys, webhooks, CRM API writes) it saves that account back to Supabase, one save at a time per account.
+- Sign-in tokens are saved only as SHA-256 hashes, never as the raw value. A sign-out removes the token from the database too.
+- Browser demos for visitors without an account still live in memory only. So do API rate limits and delivery state.
+- Supabase talks through the REST API with plain `fetch`, so no new package is needed.
+- The secret key bypasses Row Level Security. Keep it in Render only; never put it in the browser, GitHub or chat.
+
+`GET /api/health` shows which storage is active: `{ "ok": true, "storage": "supabase", "storageConfigured": true, "storageReady": true, "savedAt": "…", "storageError": null, "accounts": 3 }`. In memory mode it shows `"storage": "memory"`. If the keys are set but the tables are missing, `storageReady` is `false` and `storageError` shows the Supabase message.
+
 ## Health check
 
-`GET /api/health` returns `{ "ok": true }`. Render uses it to check the app is up.
+`GET /api/health` returns `{ "ok": true, ... }`. Render uses it to check the app is up.
 
 Tests (agent engine, calendar rules, AI answers, CRM API, webhooks and accounts):
 
@@ -118,8 +140,10 @@ Every tool call is logged on the call.
 
 | File | What it holds |
 |---|---|
-| `server.js` | Express 5 API, in-memory store, serves the built page |
+| `server.js` | Express 5 API, in-memory store with optional Supabase saves, serves the built page |
 | `accounts.js` | Accounts: sign up, sign in, sign-in tokens, each account's own profile, password change |
+| `supabase.js` | Saves accounts and tokens to Supabase (REST, plain `fetch`); off when keys are missing |
+| `supabase-schema.sql` | The two Supabase tables and their private-access settings; paste once in the SQL Editor |
 | `agent.js` | Agent config (greeting, prompt, rules), calendar slots, the rule-based conversation, call summary |
 | `ai.js` | Optional AI answers for open questions (OpenAI-compatible API; off when no key; tries a list of models in order) |
 | `crm.js` | CRM layer: API keys, contacts, bookings from outside, webhooks (signing, delivery, retries) |
@@ -130,6 +154,7 @@ Every tool call is logged on the call.
 | `test/agent.test.js` | Node tests for the engine, slot rules and AI answers |
 | `test/crm.test.js` | Node tests for contacts, API bookings, signatures and webhook delivery |
 | `test/accounts.test.js` | Node tests for sign up, sign in, tokens, profile and password change |
+| `test/supabase.test.js` | Node tests for saving and loading accounts and tokens with a fake Supabase |
 | `docs/API.md` | API and webhook guide for developers (auth, endpoints, events, signature check, curl examples) |
 
 ## API
@@ -167,7 +192,7 @@ Each visitor has their own demo. The page sends an `x-ringline-session` header (
 
 - No real calls, SMS, WhatsApp, web chat or email yet.
 - No Google Calendar, Calendly or CRM connectors yet.
-- Accounts are in memory only (demo): no email check, no password reset by email, no database and no billing yet. A restart wipes all accounts, profiles, demos, API keys and webhooks. The server keeps the newest 500 demos and 500 accounts and drops the oldest.
+- Accounts are saved to Supabase only when the keys are set; with no keys they live in memory and a restart wipes them. No email check, no password reset by email and no billing yet. Visitor demos (no account) and API rate limits are always in memory. The server keeps the newest 500 demos and 500 accounts and drops the oldest.
 - The demo reserves the fictional 555-01xx range for numbers. Never use real phone numbers in examples.
 - Legal lines: the agent says it is an AI assistant and that the call is recorded when the boxes are on. Keep them on for real calls in places that require it.
 - No medical or legal advice and no payments by phone.
