@@ -16,12 +16,15 @@ import {
   accountFromToken,
   changePassword,
   endSession,
+  loadAccounts,
   login,
   newAccountStore,
   publicAccount,
   signup,
+  tokensForAccount,
   updateProfile,
 } from "./accounts.js";
+import { createSupabaseStore, supabaseConfig } from "./supabase.js";
 import {
   WEBHOOK_EVENTS,
   addWebhook,
@@ -66,6 +69,52 @@ const AUTH_COOKIE = "rl_auth";
 const KEYS = new Map();
 const API_RATE = new Map();
 const API_LIMIT_PER_MIN = 120;
+
+// Accounts are saved to Supabase when SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are set.
+// With no keys, Ringline stays in memory mode, like the local demo.
+const SUPA_CFG = supabaseConfig();
+const SUPA = SUPA_CFG ? createSupabaseStore(SUPA_CFG) : null;
+let storage = SUPA ? "supabase" : "memory";
+let storageNote = "";
+const SAVE_QUEUES = new Map();
+
+// Save one account after a change. Saves for the same account run in order, one after another.
+// A failed save is logged and shown in /api/health; the page keeps working.
+function saveAccountSoon(account) {
+  if (!SUPA || !account) return;
+  const id = account.id;
+  const prev = SAVE_QUEUES.get(id) || Promise.resolve();
+  const next = prev.then(async () => {
+    try {
+      await SUPA.saveAccount(account, tokensForAccount(ACCOUNTS, account));
+    } catch (e) {
+      console.error("Supabase save failed:", e.message);
+    }
+  });
+  SAVE_QUEUES.set(id, next);
+}
+
+// Load saved accounts and tokens at startup, so a restart does not lose them.
+async function loadStorage() {
+  if (!SUPA) return;
+  try {
+    const loaded = await SUPA.loadAll();
+    const list = loadAccounts(ACCOUNTS, loaded.accounts, loaded.tokens);
+    for (const account of list) {
+      if (!account.data) account.data = fresh();
+      account.data._accountRef = account;
+      account.data._sid = `acct-${account.id}`;
+      for (const k of account.data.apiKeys || []) KEYS.set(k.hash, account.data);
+    }
+    storage = "supabase";
+    storageNote = "";
+    console.log(`Supabase storage ready: ${list.length} accounts loaded.`);
+  } catch (e) {
+    storage = "memory";
+    storageNote = e.message;
+    console.error("Supabase storage is not ready; using memory:", e.message);
+  }
+}
 
 function fresh() {
   return {
@@ -128,6 +177,20 @@ function session(req, res) {
   db._sid = sid;
   return db;
 }
+
+// Save a signed-in account after any change, in one place for all routes.
+// The account is looked up before the route runs, so sign-out still saves the removed token.
+app.use((req, res, next) => {
+  if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
+  if (!SUPA) return next();
+  const account = accountFor(req);
+  if (!account) return next();
+  res.on("finish", () => {
+    if (res.statusCode >= 400) return;
+    saveAccountSoon(res.locals.persistAccount || account);
+  });
+  next();
+});
 
 // Send an event to webhooks. The caller does not wait for the delivery.
 function emit(db, type, data) {
@@ -196,7 +259,15 @@ function parseFaqs(text) {
 }
 
 app.get("/api/health", (req, res) => {
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    storage,
+    storageConfigured: !!SUPA,
+    storageReady: !storageNote,
+    savedAt: SUPA ? SUPA.status().lastOkAt : null,
+    storageError: storageNote || (SUPA ? SUPA.status().lastError : null) || null,
+    accounts: ACCOUNTS.byId.size,
+  });
 });
 
 app.get("/api/state", (req, res) => {
@@ -439,6 +510,7 @@ app.post("/api/auth/signup", (req, res) => {
   account.data._accountRef = account;
   account.data._sid = `acct-${account.id}`;
   setAuthCookie(res, out.token);
+  res.locals.persistAccount = account;
   res.status(201).json({ account: publicAccount(account), state: publicState(account.data) });
 });
 
@@ -450,6 +522,7 @@ app.post("/api/auth/login", (req, res) => {
   account.data._accountRef = account;
   account.data._sid = `acct-${account.id}`;
   setAuthCookie(res, out.token);
+  res.locals.persistAccount = account;
   res.json({ account: publicAccount(account), state: publicState(account.data) });
 });
 
@@ -564,6 +637,12 @@ function apiAuth(req, res, next) {
   }
   record.lastUsedAt = now();
   req.apiDb = db;
+  // A CRM write changes the owning account's data. Save it like a page change.
+  if (SUPA && db._accountRef && req.method !== "GET" && req.method !== "HEAD") {
+    res.on("finish", () => {
+      if (res.statusCode < 400) saveAccountSoon(db._accountRef);
+    });
+  }
   next();
 }
 
@@ -722,6 +801,9 @@ app.use((req, res) => {
   res.sendFile(path.join(dist, "index.html"));
 });
 
+await loadStorage();
+
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Ringline demo is running at http://localhost:${PORT}`);
+  console.log(`Storage: ${storage}${SUPA && storageNote ? " (Supabase is set but not ready)" : ""}`);
 });
