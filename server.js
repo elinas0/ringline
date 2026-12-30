@@ -26,6 +26,17 @@ import {
 } from "./accounts.js";
 import { createSupabaseStore, supabaseConfig } from "./supabase.js";
 import {
+  applyRetellEvent,
+  connectVoice,
+  createRetellClient,
+  findAccountByAgentId,
+  findAccountByToolSecret,
+  publicVoice,
+  retellConfig,
+  runTool,
+  verifyRetellSignature,
+} from "./voice.js";
+import {
   WEBHOOK_EVENTS,
   addWebhook,
   bookFromApi,
@@ -44,8 +55,19 @@ const PORT = Number(process.env.PORT) || 3000;
 // Optional: set AI_API_KEY to let an AI model answer questions the rules do not cover.
 // With no key, the demo stays rule based and makes no network calls.
 const AI = aiConfig();
+// Optional: set RETELL_API_KEY to turn on real phone calls through Retell AI.
+// With no key, the demo stays as it is and no Retell calls are made.
+const VOICE = retellConfig();
 
-app.use(express.json());
+// Keep the raw body so Retell webhook and tool signatures can be checked.
+app.use(
+  express.json({
+    limit: "1mb",
+    verify: (req, res, buf) => {
+      req.rawBody = buf.toString("utf8");
+    },
+  })
+);
 
 const AREAS = [
   { code: "201", city: "New Jersey" },
@@ -128,6 +150,7 @@ function fresh() {
     webhooks: [],
     deliveries: [],
     events: [],
+    voice: null,
     seq: { booking: 0, contact: 0, webhook: 0, delivery: 0, event: 0 },
   };
 }
@@ -225,6 +248,7 @@ function publicState(db) {
     areas: AREAS,
     bookings: db.bookings,
     calls: db.calls,
+    voice: publicVoice(db, VOICE),
     account: db._accountRef ? publicAccount(db._accountRef) : null,
     api: {
       keys: db.apiKeys.map(publicKey),
@@ -268,6 +292,8 @@ app.get("/api/health", (req, res) => {
     savedAt: SUPA ? SUPA.status().lastOkAt : null,
     storageError: storageNote || (SUPA ? SUPA.status().lastError : null) || null,
     accounts: ACCOUNTS.byId.size,
+    voice: VOICE ? "retell" : "demo",
+    voiceNumber: VOICE?.fromNumber ? fmtPhone(VOICE.fromNumber) : null,
   });
 });
 
@@ -278,6 +304,7 @@ app.get("/api/state", (req, res) => {
 app.post("/api/business", (req, res) => {
   const db = session(req, res);
   const b = req.body || {};
+
   const name = String(b.name || "").trim().slice(0, 60);
   if (!name) return res.status(400).json({ error: "Add a business name." });
 
@@ -331,9 +358,12 @@ app.post("/api/business", (req, res) => {
     createdAt: now(),
   };
 
+  // Keep the Retell agent link so Connect updates the same agent instead of making a new one.
+  const linkedVoice = db.voice;
   Object.assign(db, fresh());
   db.business = business;
   db.agent = buildAgentConfig(business);
+  if (linkedVoice) db.voice = linkedVoice;
   res.status(201).json({ state: publicState(db) });
 });
 
@@ -792,6 +822,108 @@ app.get("/api/v1/messages", apiAuth, (req, res) => {
   res.json({ messages: list.slice(0, limit), count: list.length });
 });
 
+// ---------- Real calls (Retell AI) ----------
+
+// Signed-in owner: create or update the Retell agent from the business form.
+app.post("/api/voice/connect", async (req, res) => {
+  const account = accountFor(req);
+  if (!account) return res.status(401).json({ error: "Sign in first." });
+  const db = session(req, res);
+  if (!db.business) return res.status(409).json({ error: "Create the business first." });
+  if (!VOICE) {
+    return res.status(409).json({ error: "Real calls are off. Add RETELL_API_KEY in Render, then restart the service." });
+  }
+  try {
+    const client = createRetellClient(VOICE);
+    await connectVoice({ client, db, business: db.business, config: VOICE, now: new Date() });
+    res.json({ state: publicState(db) });
+  } catch (e) {
+    console.error("Retell connect failed:", e.message);
+    res.status(502).json({ error: `Retell did not save the agent. ${e.message}` });
+  }
+});
+
+// Signed-in owner: Ringline calls the owner's phone through Retell (test call).
+const CALL_RATE = new Map();
+const CALL_LIMIT = 3;
+const CALL_WINDOW_MS = 10 * 60 * 1000;
+app.post("/api/voice/test-call", async (req, res) => {
+  const account = accountFor(req);
+  if (!account) return res.status(401).json({ error: "Sign in first." });
+  const db = session(req, res);
+  if (!VOICE) {
+    return res.status(409).json({ error: "Real calls are off. Add RETELL_API_KEY in Render, then restart the service." });
+  }
+  if (!db.voice?.agentId) return res.status(409).json({ error: "Connect real calls first." });
+  if (!VOICE.fromNumber) {
+    return res.status(409).json({
+      error: "No real phone number is set yet. Buy a number in Retell, then add RETELL_FROM_NUMBER in Render.",
+    });
+  }
+  const raw = String(req.body?.phone || account.phone || "").trim();
+  const to = normalizePhone(raw);
+  if (!to) {
+    return res.status(400).json({ error: "Add your phone number in Profile, or type a 10 digit US number." });
+  }
+  const nowMs = Date.now();
+  const recent = (CALL_RATE.get(account.id) || []).filter((t) => nowMs - t < CALL_WINDOW_MS);
+  if (recent.length >= CALL_LIMIT) {
+    res.setHeader("Retry-After", "600");
+    return res.status(429).json({ error: "Too many test calls. Wait 10 minutes and try again." });
+  }
+  recent.push(nowMs);
+  CALL_RATE.set(account.id, recent);
+  try {
+    const client = createRetellClient(VOICE);
+    const out = await client.createPhoneCall({
+      from_number: VOICE.fromNumber,
+      to_number: to,
+      override_agent_id: db.voice.agentId,
+      metadata: { accountId: account.id },
+    });
+    res.status(201).json({ ok: true, to: fmtPhone(to), callId: out.call_id || null });
+  } catch (e) {
+    console.error("Retell test call failed:", e.message);
+    res.status(502).json({ error: `Retell refused the call. ${e.message}` });
+  }
+});
+
+// Public webhook for Retell custom functions (check_slots, book_slot, take_message).
+// The secret in the URL picks the account; the signature proves the request came from Retell.
+app.post("/api/voice/retell/tools/:secret/:tool", (req, res) => {
+  if (!VOICE) return res.status(404).json({ error: "Real calls are off." });
+  const sig = req.get("x-retell-signature");
+  if (!verifyRetellSignature(req.rawBody ?? "", VOICE.key, sig)) {
+    return res.status(401).json({ error: "Bad signature." });
+  }
+  const account = findAccountByToolSecret(ACCOUNTS, req.params.secret);
+  if (!account) return res.status(404).json({ error: "Unknown account." });
+  if (!account.data) account.data = fresh();
+  const db = account.data;
+  const body = req.body || {};
+  const out = runTool(db, req.params.tool, body.args || {}, body.call || {}, new Date());
+  if (SUPA) saveAccountSoon(account);
+  res.json(out);
+});
+
+// Public webhook for Retell call events: call_started, call_ended, call_analyzed.
+app.post("/api/voice/retell/webhook", (req, res) => {
+  if (!VOICE) return res.status(404).send();
+  const sig = req.get("x-retell-signature");
+  if (!verifyRetellSignature(req.rawBody ?? "", VOICE.key, sig)) {
+    return res.status(401).json({ error: "Bad signature." });
+  }
+  const { event, call } = req.body || {};
+  const account = findAccountByAgentId(ACCOUNTS, call?.agent_id);
+  if (!account) return res.status(204).send();
+  if (!account.data) account.data = fresh();
+  const db = account.data;
+  const out = applyRetellEvent(db, event, call, new Date());
+  if (out.changed && SUPA) saveAccountSoon(account);
+  for (const e of out.events) emit(db, e.type, e.data);
+  res.status(204).send();
+});
+
 app.use("/api", (req, res) => {
   res.status(404).json({ error: "Not found." });
 });
@@ -807,4 +939,5 @@ await loadStorage();
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Ringline demo is running at http://localhost:${PORT}`);
   console.log(`Storage: ${storage}${SUPA && storageNote ? " (Supabase is set but not ready)" : ""}`);
+  console.log(`Real calls: ${VOICE ? "retell" : "off (demo only)"}`);
 });
