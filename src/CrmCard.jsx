@@ -1,6 +1,7 @@
 // "Connect your CRM" card: API keys, webhooks and recent deliveries.
 // Kept in its own file so App.jsx stays small.
 import { useState } from "react";
+import VoiceCard from "./VoiceCard.jsx";
 
 async function api(path, body, method) {
   const headers = {};
@@ -93,6 +94,14 @@ export default function CrmCard({ state, baseUrl, onState, onError }) {
   }
 
   return (
+    <>
+    <VoiceCard
+      key={`${state.account?.id || "guest"}-${state.business?.createdAt || ""}`}
+      state={state}
+      account={state.account || null}
+      onState={onState}
+      onError={onError}
+    />
     <section className="card">
       <div className="card-head">
         <div>
@@ -285,5 +294,6 @@ export default function CrmCard({ state, baseUrl, onState, onError }) {
         The API allows 120 requests a minute per key. Webhooks go only to public addresses.
       </p>
     </section>
+    </>
   );
 }
