@@ -180,14 +180,15 @@ function session(req, res) {
 
 // Save a signed-in account after any change, in one place for all routes.
 // The account is looked up before the route runs, so sign-out still saves the removed token.
+// Sign-up has no account before the route runs; that route sets res.locals.persistAccount.
 app.use((req, res, next) => {
   if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
   if (!SUPA) return next();
   const account = accountFor(req);
-  if (!account) return next();
   res.on("finish", () => {
     if (res.statusCode >= 400) return;
-    saveAccountSoon(res.locals.persistAccount || account);
+    const target = res.locals.persistAccount || account;
+    if (target) saveAccountSoon(target);
   });
   next();
 });
@@ -577,22 +578,6 @@ app.delete("/api/keys/:id", (req, res) => {
   res.json({ state: publicState(db) });
 });
 
-app.get("/api/webhooks", (req, res) => {
-  const db = session(req, res);
-  res.json({
-    webhooks: db.webhooks.map(publicWebhook),
-    deliveries: db.deliveries.slice(0, 50),
-    events: WEBHOOK_EVENTS,
-  });
-});
-
-app.post("/api/webhooks", (req, res) => {
-  const db = session(req, res);
-  const out = addWebhook(db, req.body);
-  if (out.error) return res.status(out.status).json({ error: out.error });
-  res.status(201).json({ webhook: publicWebhook(out.webhook), secret: out.webhook.secret, state: publicState(db) });
-});
-
 app.delete("/api/webhooks/:id", (req, res) => {
   const db = session(req, res);
   const i = db.webhooks.findIndex((w) => w.id === req.params.id);
@@ -685,36 +670,6 @@ app.get("/api/v1/contacts/:id", apiAuth, (req, res) => {
   res.json({ contact });
 });
 
-app.patch("/api/v1/contacts/:id", apiAuth, (req, res) => {
-  const db = req.apiDb;
-  const contact = db.contacts.find((c) => c.id === req.params.id);
-  if (!contact) return res.status(404).json({ error: "Contact not found." });
-  const b = req.body || {};
-  if (b.name !== undefined) contact.name = String(b.name).trim().slice(0, 80) || contact.name;
-  if (b.phone !== undefined) {
-    const raw = String(b.phone || "").trim();
-    const phone = raw ? normalizePhone(raw) : null;
-    if (raw && !phone) {
-      return res.status(400).json({ error: "The phone number is not valid. Use 10 digits, for example 732-555-0101." });
-    }
-    contact.phone = phone;
-  }
-  if (b.email !== undefined) {
-    const email = String(b.email || "").trim().toLowerCase().slice(0, 120);
-    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ error: "The email address is not valid." });
-    }
-    contact.email = email || null;
-  }
-  if (Array.isArray(b.tags)) {
-    contact.tags = [...new Set(b.tags.map((t) => String(t).trim().slice(0, 30)).filter(Boolean))].slice(0, 12);
-  }
-  if (b.notes !== undefined) contact.notes = String(b.notes || "").slice(0, 2000);
-  contact.updatedAt = now();
-  emit(db, "contact.updated", { contact, source: "api" });
-  res.json({ contact });
-});
-
 app.get("/api/v1/bookings", apiAuth, (req, res) => {
   const db = req.apiDb;
   const limit = intLimit(req.query.limit);
@@ -737,23 +692,6 @@ app.get("/api/v1/bookings/:id", apiAuth, (req, res) => {
   const db = req.apiDb;
   const booking = db.bookings.find((x) => x.id === req.params.id);
   if (!booking) return res.status(404).json({ error: "Booking not found." });
-  res.json({ booking });
-});
-
-app.patch("/api/v1/bookings/:id", apiAuth, (req, res) => {
-  const db = req.apiDb;
-  const booking = db.bookings.find((x) => x.id === req.params.id);
-  if (!booking) return res.status(404).json({ error: "Booking not found." });
-  const status = String(req.body?.status || "");
-  if (status !== "cancelled") {
-    return res.status(400).json({ error: "Only status \"cancelled\" can be set here, for example { \"status\": \"cancelled\" }." });
-  }
-  if ((booking.status || "booked") === "cancelled") {
-    return res.status(409).json({ error: "This booking is already cancelled." });
-  }
-  booking.status = "cancelled";
-  booking.cancelledAt = now();
-  emit(db, "booking.cancelled", { booking, source: "api" });
   res.json({ booking });
 });
 
