@@ -505,10 +505,56 @@ export default function App() {
           </ol>
         </section>
 
+        {canUse && business && !editing && (
+          <nav className="workspace-nav" aria-label="Workspace sections">
+            <a href="#overview">Overview</a>
+            <a href="#agent">AI agent</a>
+            <a href="#phone">Phone number</a>
+            <a href="#calls">Calls</a>
+            <a href="#bookings">Bookings</a>
+            <a href="#integrations">Integrations</a>
+          </nav>
+        )}
+
         {error && (
           <div className="alert" role="alert">
             {error}
           </div>
+        )}
+
+        {canUse && business && !editing && (
+          <section className="overview-panel" id="overview" aria-label="Business overview">
+            <div className="overview-heading">
+              <div>
+                <div className="kicker">Workspace overview</div>
+                <h2>{business.name}</h2>
+                <p>{business.type || "Business workspace"} · Your AI receptionist at a glance</p>
+              </div>
+              <span className="status-pill"><span /> Agent workspace active</span>
+            </div>
+            <div className="metric-grid">
+              <article className="metric-card">
+                <span className="metric-label">Phone number</span>
+                <strong>{number ? number.display : "Not connected"}</strong>
+                <small>{number ? "Demo number connected" : "Choose a number to continue"}</small>
+              </article>
+              <article className="metric-card">
+                <span className="metric-label">Bookings</span>
+                <strong>{state.bookings.length}</strong>
+                <small>Appointments on your calendar</small>
+              </article>
+              <article className="metric-card">
+                <span className="metric-label">Completed calls</span>
+                <strong>{ended.length}</strong>
+                <small>Calls in your recent history</small>
+              </article>
+              <article className="metric-card">
+                <span className="metric-label">Services configured</span>
+                <strong>{business.services.length}</strong>
+                <small>Services your agent can discuss</small>
+              </article>
+            </div>
+          </section>
         )}
 
         {!canUse && <AuthCard initialMode={authStart} onAuthed={signedIn} onGuest={tryGuest} />}
@@ -689,7 +735,7 @@ export default function App() {
         )}
 
         {canUse && business && !editing && agent && (
-          <section className="card">
+          <section className="card" id="agent">
             <div className="card-head">
               <div>
                 <div className="kicker">Step 2 · Agent</div>
@@ -735,7 +781,7 @@ export default function App() {
         )}
 
         {canUse && business && !editing && (
-          <section className="card">
+          <section className="card" id="phone">
             <div className="kicker">Step 3 · Phone number</div>
             <h2>{number ? `Your number: ${number.display}` : "Get a phone number for your agent"}</h2>
             {!number ? (
@@ -793,7 +839,7 @@ export default function App() {
         {canUse && business && !editing && number && (
           <>
             <div className="two-col">
-              <section className="card call-card">
+              <section className="card call-card" id="calls">
                 <div className="kicker">Step 4 · Test call</div>
                 <h2>{active ? "On a call" : "Call your agent"}</h2>
 
@@ -904,7 +950,7 @@ export default function App() {
                 )}
               </section>
 
-              <section className="card calendar-card">
+              <section className="card calendar-card" id="bookings">
                 <div className="card-head">
                   <div>
                     <div className="kicker">Built-in calendar</div>
@@ -953,7 +999,7 @@ export default function App() {
             </div>
 
             {ended.length > 0 && (
-              <section className="card">
+              <section className="card" id="call-history">
                 <div className="kicker">Call history</div>
                 <h2>Past calls</h2>
                 <ul className="calls">
@@ -994,13 +1040,15 @@ export default function App() {
         )}
 
         {canUse && business && !editing && (
-          <CrmCard
-            key={`${account?.id || "guest"}-${business.createdAt || ""}`}
-            state={state}
-            baseUrl={baseUrl}
-            onState={setState}
-            onError={setError}
-          />
+          <div id="integrations">
+            <CrmCard
+              key={`${account?.id || "guest"}-${business.createdAt || ""}`}
+              state={state}
+              baseUrl={baseUrl}
+              onState={setState}
+              onError={setError}
+            />
+          </div>
         )}
 
         <footer className="foot">
